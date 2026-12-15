@@ -5,12 +5,10 @@ from __future__ import annotations
 import asyncio
 import types
 from collections import deque
-from collections.abc import Iterable, Sequence
-from typing import Any, Generic, Self, cast, overload
+from collections.abc import Iterable
+from typing import Any, Generic, NotRequired, Self, TypedDict
 
-from typing_extensions import TypeVar
-
-from aiopulse._sentinel import MISSING
+from aiopulse._sentinel import _Sentinel  # pyright: ignore[reportPrivateUsage]
 from aiopulse.callback import (
     RT,
     CallbackFailure,
@@ -18,223 +16,18 @@ from aiopulse.callback import (
     CallbackOutcome,
     RT_co,
 )
+from aiopulse.exception import CallbackExceptionGroup, unrequested_cancel
 from aiopulse.policy import ExceptionsPolicy, ExecutionPolicy
 
-ExceptionT_co = TypeVar(
-    "ExceptionT_co",
-    bound=Exception,
-    covariant=True,
-    default=Exception,
-)
-_ExceptionT = TypeVar("_ExceptionT", bound=Exception)
-_BaseExceptionT = TypeVar("_BaseExceptionT", bound=BaseException)
 
+class ExecutorParams(TypedDict):
+    """Parameters for configuring a CallbackExecutor."""
 
-def _is_derived_exception(
-    original: BaseException,
-    candidate: BaseException,
-) -> bool:
-    if original is candidate:
-        return True
-    if not isinstance(original, BaseExceptionGroup) or not isinstance(
-        candidate, BaseExceptionGroup
-    ):
-        return False
-    if original.message != candidate.message:
-        return False
-
-    unmatched = list(original.exceptions)
-    for candidate_exception in candidate.exceptions:
-        for index, original_exception in enumerate(unmatched):
-            if _is_derived_exception(
-                original_exception,
-                candidate_exception,
-            ):
-                del unmatched[index]
-                break
-        else:
-            return False
-    return bool(candidate.exceptions)
-
-
-class CallbackCancelledError(Exception):
-    """A callback ended with a cancellation the executor did not request.
-
-    For example, the callback awaited a cancelled future or task, or it
-    cancelled itself. The executor records this error as a callback failure
-    in place of the original ``asyncio.CancelledError``, which is kept as
-    ``__cause__``. Reporting it as an ordinary exception keeps it from being
-    mistaken for a cancellation of the consumer.
-    """
-
-
-def _unrequested_cancel(
-    cause: asyncio.CancelledError,
-) -> CallbackCancelledError:
-    """Build the failure recorded for an unrequested cancellation.
-
-    The executor did not request the cancellation. Withdraws every
-    pending cancellation request of the current task,
-    which then finishes normally instead of cancelled.
-    """
-    task = asyncio.current_task()
-    assert task is not None
-    while task.cancelling():
-        task.uncancel()
-    error = CallbackCancelledError("callback was cancelled unexpectedly")
-    error.__cause__ = cause
-    return error
-
-
-class CallbackExceptionGroup(
-    ExceptionGroup[ExceptionT_co],
-    Generic[ExceptionT_co, RT_co],
-):
-    """Exception group carrying structured metadata for callback failures.
-
-    The members are the exceptions of the failure records, unchanged: the
-    exceptions raised by the callbacks, or CallbackCancelledError for a
-    cancellation the executor did not request. The records are available
-    through ``failures``, one per member exception and in the same order.
-
-    Preserving the original exceptions maintains native ExceptionGroup
-    semantics, including exception matching and ``except*`` handling.
-    Subgroups created by ``split()``, ``subgroup()`` and ``except*`` keep
-    the records of their members.
-
-    Type parameters are the member exception type and the callback result
-    type.
-    """
-
-    def __new__(
-        cls,
-        message: str,
-        failures: tuple[CallbackFailure[RT_co], ...],
-        *,
-        _exceptions: Sequence[ExceptionT_co] | None = None,
-    ) -> Self:
-        """Create a group from failure records.
-
-        Args:
-            message: Message of the group.
-            failures: Failure records; their exceptions become the members.
-            _exceptions: Internal. Members to use instead of the records'
-                exceptions, one per record, when deriving a subgroup whose
-                members are derived groups themselves.
-
-        Raises:
-            ValueError: If there are no failures, or ``_exceptions`` does not
-                hold exactly one exception for each failure.
-        """
-        if _exceptions is None:
-            exceptions = cast(
-                "tuple[ExceptionT_co, ...]",
-                tuple(failure.exception for failure in failures),
-            )
-        elif len(_exceptions) != len(failures):
-            raise ValueError("one exception is required for each failure")
-        else:
-            exceptions = tuple(_exceptions)
-        return super().__new__(cls, message, exceptions)
-
-    def __init__(
-        self,
-        message: str,
-        failures: tuple[CallbackFailure[RT_co], ...],
-        *,
-        _exceptions: Sequence[ExceptionT_co] | None = None,
-    ) -> None:
-        """Store the failure records; arguments are described in __new__."""
-        self._failures = failures
-
-    @property
-    def failures(self) -> tuple[CallbackFailure[RT_co], ...]:
-        """Failure records, one per member exception, in the same order."""
-        return self._failures
-
-    def __repr__(self) -> str:  # noqa: D105
-        details = ", ".join(
-            f"(index={err.index}, exc={err.exception!r})"
-            for err in self.failures
-        )
-        return f"CallbackExceptionGroup({self.message!r}, errors=[{details}])"
-
-    @overload
-    def derive(
-        self,
-        excs: Sequence[_ExceptionT],
-        /,
-    ) -> CallbackExceptionGroup[_ExceptionT, RT_co]: ...
-
-    @overload
-    def derive(
-        self,
-        excs: Sequence[_BaseExceptionT],
-        /,
-    ) -> BaseExceptionGroup[_BaseExceptionT]: ...
-
-    def derive(
-        self,
-        excs: Sequence[BaseException],
-        /,
-    ) -> BaseExceptionGroup[BaseException]:
-        """Create a group of the same type for a subset of the members.
-
-        Used by ``split()``, ``subgroup()`` and ``except*``. Each exception
-        keeps its failure record. An exception is either a member of this
-        group, matched by identity, or a group derived from a nested group
-        member.
-
-        Args:
-            excs: Exceptions of the new group.
-
-        Returns:
-            A group with the given exceptions and their failure records.
-
-        Raises:
-            ValueError: If ``excs`` is empty or an exception has no unused
-                matching failure record in this group.
-        """
-        remaining = dict(enumerate(self.failures))
-        by_identity: dict[int, list[int]] = {}
-        for position, failure in remaining.items():
-            by_identity.setdefault(id(failure.exception), []).append(position)
-
-        failures: list[CallbackFailure[RT_co]] = []
-        derived_exceptions: list[Exception] = []
-
-        for exception in excs:
-            if not isinstance(exception, Exception):
-                raise ValueError(
-                    "derived exceptions must come from this group"
-                )
-            match: int | None = None
-            if isinstance(exception, BaseExceptionGroup):
-                for position, failure in remaining.items():
-                    if _is_derived_exception(failure.exception, exception):
-                        match = position
-                        break
-            else:
-                for position in by_identity.get(id(exception), ()):
-                    if position in remaining:
-                        match = position
-                        break
-            if match is None:
-                raise ValueError(
-                    "derived exceptions must come from this group"
-                )
-            failures.append(remaining.pop(match))
-            derived_exceptions.append(exception)
-
-        group_type = cast(
-            "type[CallbackExceptionGroup[Exception, RT_co]]",
-            type(self),
-        )
-        return group_type(
-            self.message,
-            tuple(failures),
-            _exceptions=tuple(derived_exceptions),
-        )
+    concurrency: NotRequired[int]
+    buffer_size: NotRequired[int]
+    timeout: NotRequired[float | None]
+    execution_policy: NotRequired[ExecutionPolicy]
+    exceptions_policy: NotRequired[ExceptionsPolicy]
 
 
 class CallbackExecutor(Generic[RT_co]):
@@ -271,6 +64,7 @@ class CallbackExecutor(Generic[RT_co]):
         invocations: Iterable[CallbackInvocation[..., RT_co]],
         concurrency: int = 1,
         buffer_size: int = 0,
+        timeout: float | None = None,
         execution_policy: ExecutionPolicy = ExecutionPolicy.SEQUENTIAL,
         exceptions_policy: ExceptionsPolicy = ExceptionsPolicy.FAIL_FAST,
     ) -> None:
@@ -283,6 +77,7 @@ class CallbackExecutor(Generic[RT_co]):
             buffer_size: Additional capacity for pending tasks beyond the
                 concurrency limit. Completed but unconsumed tasks occupy this
                 capacity.
+            timeout: Optional timeout in seconds for all callbacks execution.
             execution_policy: Policy controlling the order in which results
                 are yielded.
             exceptions_policy: Policy controlling callback failure handling.
@@ -320,6 +115,7 @@ class CallbackExecutor(Generic[RT_co]):
         self._wakeup = asyncio.Event()
         self._next_lock = asyncio.Lock()
         self._close_lock = asyncio.Lock()
+        self._timeout = timeout
 
     @property
     def _running(self) -> int:
@@ -470,8 +266,9 @@ class CallbackExecutor(Generic[RT_co]):
             while True:
                 outcome = (await self._fetch()).result()
                 await self._schedule()
-                if outcome.result is not MISSING:
-                    return outcome.get_result()
+                if isinstance(outcome.result, _Sentinel):
+                    continue
+                return outcome.result
 
         except BaseException as exc:
             if not self._closed:
@@ -610,12 +407,18 @@ class CallbackExecutor(Generic[RT_co]):
         The task leaves the executing set as soon as the callback finishes,
         whatever the result, so a slot frees before the task is marked done.
         """
+        timeout = (
+            self._timeout
+            if isinstance(invocation.timeout, _Sentinel)
+            else invocation.timeout
+        )
         try:
-            result = await invocation()
+            async with asyncio.timeout(timeout):
+                result = await invocation()
         except asyncio.CancelledError as exc:
             if self._cancel_requested:
                 raise
-            self._task_fail(index, invocation, _unrequested_cancel(exc))
+            self._task_fail(index, invocation, unrequested_cancel(exc))
             return CallbackOutcome()
         except Exception as exc:  # noqa: BLE001
             self._task_fail(index, invocation, exc)

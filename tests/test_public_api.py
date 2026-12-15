@@ -14,6 +14,7 @@ from aiopulse import (
     invoke,
 )
 from aiopulse import callback as callback_module
+from aiopulse import exception as exception_module
 from aiopulse import executor as executor_module
 from aiopulse import policy as policy_module
 
@@ -35,7 +36,7 @@ def test_public_objects_are_the_defining_module_objects() -> None:
     assert CallbackFailure is callback_module.CallbackFailure
     assert CallbackExecutor is executor_module.CallbackExecutor
     assert CallbackExceptionGroup is executor_module.CallbackExceptionGroup
-    assert CallbackCancelledError is executor_module.CallbackCancelledError
+    assert CallbackCancelledError is exception_module.CallbackCancelledError
     assert ExceptionsPolicy is policy_module.ExceptionsPolicy
     assert ExecutionPolicy is policy_module.ExecutionPolicy
 

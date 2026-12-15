@@ -6,6 +6,7 @@ from typing import assert_type
 from aiopulse import CallbackExecutor, invoke
 from aiopulse.callback import CallbackFailure, CallbackInvocation
 from aiopulse.executor import CallbackExceptionGroup
+from aiopulse.manager import ExecutorManager
 
 
 class Animal:
@@ -24,6 +25,11 @@ async def identify(value: int, *, prefix: str = "item") -> str:
 @invoke
 async def make_dog() -> Dog:
     return Dog()
+
+
+@invoke(timeout=1)
+async def timed_identify(value: int) -> str:
+    return str(value)
 
 
 def accept_animal_executor(_executor: CallbackExecutor[Animal]) -> None:
@@ -47,6 +53,15 @@ async def check_executor_types() -> None:
     dog_executor = CallbackExecutor(dogs)
     accept_animal_executor(dog_executor)
     assert_type(await anext(dog_executor), Dog)
+
+
+async def check_timeout_and_manager_types() -> None:
+    invocation = timed_identify(1)
+    assert_type(await invocation(), str)
+
+    manager = ExecutorManager(concurrency=2, timeout=None)
+    executor = manager.execute([invocation], concurrency=1)
+    assert_type(executor, CallbackExecutor[str])
 
 
 def check_exception_group_types() -> None:

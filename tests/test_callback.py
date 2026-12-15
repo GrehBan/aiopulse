@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from aiopulse._sentinel import MISSING
 from aiopulse.callback import CallbackInvocation, invoke
 
 
@@ -92,6 +93,34 @@ def test_invoke_creates_lazy_factory_and_preserves_metadata() -> None:
     assert str(inspect.signature(factory)) == (
         "(value: 'int', *, scale: 'int' = 2) -> 'str'"
     )
+
+
+def test_invoke_timeout_defaults_and_overrides() -> None:
+    @invoke
+    async def inherited() -> int:
+        return 1
+
+    @invoke(timeout=5)
+    async def configured() -> int:
+        return 2
+
+    @invoke(timeout=None)
+    async def disabled() -> int:
+        return 3
+
+    assert inherited().timeout is MISSING
+    assert configured().timeout == 5
+    assert disabled().timeout is None
+
+
+def test_invoke_accepts_timeout_with_direct_decorator_call() -> None:
+    async def callback(value: int) -> int:
+        return value
+
+    invocation = invoke(callback, timeout=2)(4)
+
+    assert invocation.timeout == 2
+    assert invocation.args == (4,)
 
 
 @pytest.mark.asyncio
