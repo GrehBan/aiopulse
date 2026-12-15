@@ -7,8 +7,8 @@ and callback failure handling.
 from __future__ import annotations
 
 from aiopulse.callback import CallbackFailure, invoke
+from aiopulse.exception import CallbackCancelledError
 from aiopulse.executor import (
-    CallbackCancelledError,
     CallbackExceptionGroup,
     CallbackExecutor,
 )

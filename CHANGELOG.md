@@ -5,7 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.0.6] 2026-12-15
+
+### Added
+
+- Add `ExecutorManager` for reusing `CallbackExecutor` defaults across
+  executions, with per-execution overrides.
+- Add optional callback timeouts at both `CallbackExecutor` and `@invoke`
+  levels. An invocation timeout overrides the executor timeout.
+- Support configured decorator-factory usage with `@invoke(timeout=...)`.
+
+### Changed
+
+- `CallbackOutcome.result` is now accessed directly; the
+  `CallbackOutcome.get_result()` convenience method has been removed.
 
 ### Fixed
 

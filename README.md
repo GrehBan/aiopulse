@@ -8,8 +8,10 @@
 
 - **Explicit invocations** — use `@invoke` to turn an asynchronous function into an invocation factory. Calling the decorated function stores its arguments without executing the callback.
 - **Bounded concurrency** — limit how many callbacks execute at the same time and how many unconsumed results may wait.
+- **Callback timeouts** — set a timeout for every callback or override it for a decorated callback factory.
 - **Configurable result ordering** — yield results in invocation order or as completed work is observed.
 - **Configurable exception handling** — stop on the first callback failure or continue running and collect failures.
+- **Reusable executor defaults** — configure common executor options once and override them for individual executions.
 - **Async iteration** — consume successful callback results with `async for`.
 - **Managed task lifecycle** — use the executor as an asynchronous context manager to ensure pending work is shut down when the consumer exits.
 
@@ -84,6 +86,19 @@ second = send_message(user_id=20, message="Welcome")
 
 `first` and `second` describe calls; their callbacks have not run yet.
 
+Pass `timeout` to `invoke` to give every invocation created by that
+decorator factory a callback timeout in seconds:
+
+```python
+@invoke(timeout=5)
+async def fetch_item(item_id: int) -> str:
+    await asyncio.sleep(1)
+    return f"item-{item_id}"
+```
+
+An invocation-level timeout overrides the timeout configured on
+`CallbackExecutor`. Pass `None` to disable the timeout for that factory.
+
 Pass the resulting invocation objects to `CallbackExecutor`:
 
 ```python
@@ -133,6 +148,27 @@ await executor.aclose()
 
 An executor instance represents one execution and cannot be restarted after it has been closed.
 
+### Reusing executor configuration
+
+Use `ExecutorManager` to share default options across multiple executions.
+Options passed to `execute` override the manager's defaults; options not
+specified there keep their configured defaults.
+
+```python
+from aiopulse.manager import ExecutorManager
+
+
+manager = ExecutorManager(concurrency=4, buffer_size=2)
+
+async with manager.execute(invocations, timeout=10) as executor:
+    async for result in executor:
+        print(result)
+```
+
+In this example, each execution uses a concurrency of four and a buffer size
+of two, while this execution additionally sets a timeout of ten seconds.
+`ExecutorManager` accepts the same options as `CallbackExecutor`.
+
 ## Concurrency
 
 The `concurrency` argument sets the maximum number of callbacks executing at
@@ -165,6 +201,30 @@ number of callbacks executing simultaneously.
 
 With `concurrency=1`, callbacks execute one at a time. With a value greater
 than `1`, multiple asynchronous callbacks can be in progress concurrently.
+
+## Callback timeouts
+
+Pass `timeout` to `CallbackExecutor` to apply an execution timeout to callbacks
+that do not have an invocation-level timeout:
+
+```python
+async with CallbackExecutor(
+    invocations,
+    concurrency=5,
+    timeout=10,
+) as executor:
+    async for result in executor:
+        print(result)
+```
+
+The timeout is in seconds. `None`, the default, disables executor-level
+timeouts. A timeout configured with `@invoke(timeout=...)` overrides the
+executor timeout for that decorated callback. A timeout of `None` passed to
+`invoke` disables timeouts for its invocations.
+
+When a callback exceeds its timeout, `asyncio.timeout` cancels the callback
+and converts the timeout to `TimeoutError`. The error is handled by the
+configured exception policy like any other ordinary callback exception.
 
 ## Result ordering
 
@@ -279,15 +339,19 @@ Because `ExceptionGroup` is a Python 3.11 feature, it is available under the min
 
 ## API reference
 
-### `invoke(callback)`
+### `invoke(callback=None, *, timeout=None)`
 
-Decorator that converts an asynchronous callback into an invocation factory.
+Decorator or decorator factory that converts an asynchronous callback into an
+invocation factory.
 
 - Preserves the callback's parameter signature for callers and type checkers.
 - Calling the decorated function creates an invocation object.
 - Does not execute the callback.
+- Accepts `timeout` in seconds; a per-factory timeout overrides the executor timeout.
+- `@invoke(timeout=...)` creates a configured decorator.
+- `None` disables timeout enforcement.
 
-### `CallbackExecutor(invocations, concurrency=1, buffer_size=0, execution_policy=ExecutionPolicy.SEQUENTIAL, exceptions_policy=ExceptionsPolicy.FAIL_FAST)`
+### `CallbackExecutor(invocations, concurrency=1, buffer_size=0, timeout=None, execution_policy=ExecutionPolicy.SEQUENTIAL, exceptions_policy=ExceptionsPolicy.FAIL_FAST)`
 
 Executes an iterable of callback invocations and yields successful results.
 
@@ -296,10 +360,21 @@ Executes an iterable of callback invocations and yields successful results.
 | `invocations` | Iterable of callback invocation objects to execute. |
 | `concurrency` | Maximum number of callbacks executing simultaneously. Must be at least `1`. |
 | `buffer_size` | Additional pending-task capacity, including completed but unconsumed tasks. Must be non-negative. |
+| `timeout` | Optional timeout in seconds applied to callbacks without an invocation-level timeout. |
 | `execution_policy` | Controls the order in which successful results are yielded. |
 | `exceptions_policy` | Controls how callback failures affect execution. |
 
 `CallbackExecutor` implements the asynchronous iterator protocol (`__aiter__` and `__anext__`) and asynchronous context manager protocol (`__aenter__` and `__aexit__`). It also exposes `aenter()` and `aclose()` for explicit lifecycle management.
+
+### `ExecutorManager(**params)`
+
+Import `ExecutorManager` from `aiopulse.manager`. Stores default
+`CallbackExecutor` options for creating multiple executions.
+
+Call `execute(invocations, **params)` to create a `CallbackExecutor`.
+Options passed to `execute` override the manager's defaults; unspecified
+options retain the defaults. It accepts the same configuration options as
+`CallbackExecutor`.
 
 ### `ExecutionPolicy`
 
